@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A newer push to the same branch supersedes an in-flight run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend — typecheck, unit tests, e2e
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    # The e2e suite deliberately runs against a real Postgres and Redis
+    # rather than mocks: it exercises row-level locking, the append-only
+    # ledger trigger, and BullMQ job processing, none of which a stubbed
+    # database would actually verify.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: invoice_financing_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # .env/.env.test are gitignored (they hold local secrets), so CI
+      # writes its own. These secrets are throwaway values for this job.
+      - name: Write CI environment
+        run: |
+          cat > .env.test <<'EOF'
+          DB_HOST=localhost
+          DB_PORT=5432
+          DB_USERNAME=postgres
+          DB_PASSWORD=postgres
+          DB_DATABASE=invoice_financing_test
+
+          JWT_ACCESS_SECRET=ci-access-secret
+          JWT_ACCESS_EXPIRES_IN_SECONDS=900
+          JWT_REFRESH_SECRET=ci-refresh-secret
+          JWT_REFRESH_EXPIRES_IN_SECONDS=3600
+
+          REDIS_HOST=localhost
+          REDIS_PORT=6379
+
+          DEFAULT_GRACE_PERIOD_DAYS=30
+          ARREARS_SCAN_CRON=0 0 * * *
+
+          THROTTLE_TTL_MS=60000
+          THROTTLE_LIMIT=1000
+          THROTTLE_DISABLED=true
+          SWAGGER_ENABLED=false
+          EOF
+          # The TypeORM CLI and the Nest ConfigModule both read .env.
+          cp .env.test .env
+
+      - name: Run migrations
+        run: npm run migration:run
+
+      - name: Typecheck (src)
+        run: npm run typecheck
+
+      - name: Typecheck (tests)
+        run: npm run typecheck:test
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit tests
+        run: npm test -- --ci
+
+      - name: Integration (e2e) tests
+        run: npm run test:e2e
+
+      # Proves the demo seed still produces a valid lifecycle — it asserts
+      # on the resulting invoice states and fails the job if they drift.
+      - name: Seed smoke test
+        run: npm run seed -- --reset
+
+  frontend:
+    name: Frontend — build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
